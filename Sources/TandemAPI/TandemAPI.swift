@@ -106,10 +106,11 @@ public enum ServiceOperation: String, CaseIterable, Codable, Sendable {
 /// `author`, so they show up in the app's activity feed and undo menu under
 /// the agent's name.
 public struct CallContext: Sendable {
-    public var author: String
+    public let author: String
 
     public init(author: String = "agent") {
-        self.author = author
+        // A blank name would count as Mike's (EditAuthor.isPerson).
+        self.author = EditAuthor.given(author) ?? "agent"
     }
 }
 
@@ -152,7 +153,10 @@ public enum ServiceJSON {
     public static func decodeRequest<C: Decodable>(_ type: C.Type, from data: Data) throws -> C {
         let body = data.allSatisfy({ $0 == 0x20 || $0 == 0x0A || $0 == 0x0D || $0 == 0x09 }) ? Data("{}".utf8) : data
         do {
-            return try decoder().decode(type, from: body)
+            // An agent's times past `Time.largestRequestedSeconds` are refused.
+            let decoder = decoder()
+            decoder.userInfo[Time.requestKey] = true
+            return try decoder.decode(type, from: body)
         } catch let error as DecodingError {
             throw ServiceError(.badRequest, DecodingErrorText.describe(error))
         }

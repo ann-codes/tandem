@@ -995,6 +995,9 @@ public struct UndoResult: Codable, Sendable {
     /// redone.
     public var labels: [String]?
     public var authors: [String]?
+    /// Why it stopped short of `count`: at an edit someone else made,
+    /// which it leaves alone.
+    public var stopped: String?
 }
 
 public struct HistoryRequest: ServiceCall {
@@ -1167,22 +1170,7 @@ public struct FramesRequest: ServiceCall {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        if c.contains(.times), try !c.decodeNil(forKey: .times) {
-            var list = try c.nestedUnkeyedContainer(forKey: .times)
-            var times: [Time] = []
-            while !list.isAtEnd {
-                if let seconds = try? list.decode(Double.self) {
-                    times.append(Time(seconds: seconds))
-                    continue
-                }
-                let text = try list.decode(String.self)
-                guard let time = TimeText.parse(text) else {
-                    throw DecodingError.dataCorruptedError(in: list, debugDescription: "\"\(text)\" isn't a time. Use seconds (83.5) or mm:ss.mmm (01:23.500).")
-                }
-                times.append(time)
-            }
-            self.times = times
-        }
+        times = try c.decodeTimes(.times)
         every = try c.decodeTime(.every)
         from = try c.decodeTime(.from)
         to = try c.decodeTime(.to)

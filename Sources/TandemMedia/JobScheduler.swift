@@ -452,6 +452,7 @@ final class JobContext: @unchecked Sendable {
     private let encoderLock: EncoderLock?
     private let lock = NSLock()
     private var cancelled = false
+    private var cancelHandlers: [UUID: @Sendable () -> Void] = [:]
     private var note: String?
     private var holdsEncoder = false
     private var lastEncoderCheck = Date.distantPast
@@ -466,7 +467,33 @@ final class JobContext: @unchecked Sendable {
 
     var isCancelled: Bool { lock.withLock { cancelled } || Task.isCancelled }
 
-    func markCancelled() { lock.withLock { cancelled = true } }
+    func markCancelled() {
+        let handlers = lock.withLock { () -> [@Sendable () -> Void] in
+            cancelled = true
+            let registered = Array(cancelHandlers.values)
+            cancelHandlers.removeAll()
+            return registered
+        }
+        handlers.forEach { $0() }
+    }
+
+    /// Registers a callback invoked immediately if the job is already
+    /// cancelled, or as soon as `markCancelled()` runs.
+    @discardableResult
+    func addCancelHandler(_ handler: @escaping @Sendable () -> Void) -> UUID {
+        let token = UUID()
+        let alreadyCancelled = lock.withLock { () -> Bool in
+            if cancelled { return true }
+            cancelHandlers[token] = handler
+            return false
+        }
+        if alreadyCancelled { handler() }
+        return token
+    }
+
+    func removeCancelHandler(_ token: UUID) {
+        lock.withLock { _ = cancelHandlers.removeValue(forKey: token) }
+    }
 
     func raise(to qos: DispatchQoS.QoSClass) {
         lock.withLock { if qos.rawValue.rawValue > currentQoS.rawValue.rawValue { currentQoS = qos } }
@@ -506,8 +533,11 @@ final class JobContext: @unchecked Sendable {
 
     /// Call between frames or chunks: throws if the job was cancelled,
     /// hands the encoder to a waiting export, and steps aside for a more
-    /// urgent job, carrying on where it left off afterwards.
-    func checkpoint() async throws {
+    /// urgent job, carrying on where it left off afterwards. A job holding
+    /// something else the urgent job may need (Bark's model) gives it back
+    /// in `stepAside` and takes it again in `stepBack`, as it does the
+    /// encoder; `stepBack` doesn't run when the job was cancelled meanwhile.
+    func checkpoint(stepAside: () async -> Void = {}, stepBack: () async throws -> Void = {}) async throws {
         try checkCancellation()
         let holding = lock.withLock { holdsEncoder }
         if holding, let encoderLock {
@@ -527,7 +557,12 @@ final class JobContext: @unchecked Sendable {
         guard let scheduler else { return }
         if scheduler.shouldYield(id: id) {
             if holding { await releaseEncoder() }
+            await stepAside()
             await scheduler.pause(id: id)
+            try checkCancellation()
+            try await stepBack()
+            // Cancelled while it waited to take things back: what it took
+            // back is given up by whoever owns it as the throw unwinds.
             try checkCancellation()
             if holding { await acquireEncoder() }
         }
