@@ -79,6 +79,18 @@ public struct RenderContext: Sendable {
     }
 }
 
+/// A video clip's picture as the composition has it: the file's size,
+/// turned upright, and whether its codec carries no alpha.
+public struct PlacedPicture: Equatable, Sendable {
+    public var size: CGSize
+    public var opaque: Bool
+
+    public init(size: CGSize, opaque: Bool) {
+        self.size = size
+        self.opaque = opaque
+    }
+}
+
 public struct BuiltComposition: @unchecked Sendable {
     public var composition: AVComposition
     public var videoComposition: AVVideoComposition
@@ -94,6 +106,10 @@ public struct BuiltComposition: @unchecked Sendable {
     /// The gain each audio composition track's tap applies, in the order
     /// of the audio mix's inputs.
     var audioGains: [TrackGain] = []
+    /// The picture each video clip draws, by clip ID, as it was placed: a
+    /// clip with none draws nothing (its file is missing, or can't be
+    /// decoded and has no converted copy).
+    public var pictures: [String: PlacedPicture] = [:]
 
     public init(composition: AVComposition, videoComposition: AVVideoComposition, audioMix: AVAudioMix, renderSize: CGSize, duration: Time, warnings: [String] = []) {
         self.composition = composition
@@ -192,14 +208,35 @@ public final class FrameRenderer: @unchecked Sendable {
         return image
     }
 
+    /// Lets go of the held and frozen pictures kept for drawing
+    /// (`FrameRecovery`), and its open readers: when the last project
+    /// closes, they're only memory.
+    public static func releaseCachedFrames() {
+        FrameRecovery.shared.reset()
+    }
+
+    /// Where the frames of `project`'s render end (`RenderPlanner.framesEnd`):
+    /// past its last clip while a transition's tail plays on, and short of
+    /// a last frame the exported file rounds away. The check reads to
+    /// here, as the privacy check does. Planned with the files the render
+    /// plays, once converted copies are ready: a plan without them leaves
+    /// out a clip macOS can't decode, and with it the tail of a transition
+    /// out of it, which the export draws.
+    public static func framesEnd(of context: RenderContext) async -> Time {
+        let (ready, _) = await ConvertedMedia.prepare(context)
+        return RenderPlanner.framesEnd(of: RenderPlanner.plan(ready.project, format: ready.format, assets: ready.assets).duration)
+    }
+
     /// When the last frame of a video `duration` long starts: the latest
     /// time a still is drawn at. A whole frame before the end only when the
     /// video ends on a frame. One that ends part way through its last
     /// frame (2.981 s at 30 fps) still shows that frame, and a frame back
     /// from the end is inside the one before it, so stills of the end
-    /// showed the wrong frame.
+    /// showed the wrong frame. The end is where the exported file's frames
+    /// end (`RenderPlanner.framesEnd`): a sliver of a frame it rounds away
+    /// isn't a frame.
     static func lastFrameStart(before duration: Time, rate: FrameRate) -> Time {
-        max(.zero, Time.frames((duration - Time(flicks: 1)).frameIndex(at: rate), at: rate))
+        max(.zero, Time.frames((RenderPlanner.framesEnd(of: duration) - Time(flicks: 1)).frameIndex(at: rate), at: rate))
     }
 
     /// The frames at `times`, in order, from one generator, so frames near

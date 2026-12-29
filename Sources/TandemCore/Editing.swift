@@ -9,6 +9,43 @@ public enum Editing {
     /// Commit, recovery and preflight share the same atomic batch validation.
     @discardableResult
     public static func apply(_ batch: EditBatch, to project: inout Project, context: inout EditContext) throws -> [ValidationIssue] {
+        var batch = batch
+        return try apply(&batch, to: &project, context: &context, adjusting: nil)
+    }
+
+    /// `apply`, with each `updateMarker` patch keeping its marker on the
+    /// timeline, as `addMarker` would have it: a time or length the patch
+    /// would leave below 0 (an agent's -0.00002 from rounding, or a marker
+    /// an older Tandem left there) is patched to 0, judged against the
+    /// project as the commands before it left it. `batch` comes back with
+    /// the patches as they ran. The coordinator commits this way and
+    /// journals what comes back, and a dry run does the same, so every
+    /// Tandem replays the journal the same way. `updateMarker` itself takes
+    /// a patch as it is, so older journals replay as they were made.
+    @discardableResult
+    public static func applyKeepingMarkersOnTheTimeline(_ batch: inout EditBatch, to project: inout Project, context: inout EditContext) throws -> [ValidationIssue] {
+        try apply(&batch, to: &project, context: &context, adjusting: keepingMarkerOnTheTimeline)
+    }
+
+    /// `redact`'s copies over split frames are on top of what was asked. When
+    /// they alone get a batch refused (a linked copy on a locked track, or
+    /// another shot of a frame they widen to), it's done without them, and
+    /// the coverage check goes on refusing to show those frames bare.
+    private static func apply(_ batch: inout EditBatch, to project: inout Project, context: inout EditContext, adjusting: ((EditCommand, Project) -> EditCommand)?) throws -> [ValidationIssue] {
+        let redacts = batch.commands.contains { if case .redact = $0 { true } else { false } }
+        do { return try applyOnce(&batch, to: &project, context: &context, adjusting: adjusting) }
+        catch let error where redacts && context.redactsWholeFrames && !context.leavesSplitFrames {
+            var plain = context
+            plain.leavesSplitFrames = true
+            guard let issues = try? applyOnce(&batch, to: &project, context: &plain, adjusting: adjusting) else { throw error }
+            plain.leavesSplitFrames = false
+            plain.warn("Couldn't hide the rest of a file frame the redaction's edge splits, because of another redaction or shot of that file, so the clip beside it can't be shown there. Unlock its privacy tracks, or move the cut onto a frame of the file, to show it.")
+            context = plain
+            return issues
+        }
+    }
+
+    private static func applyOnce(_ batch: inout EditBatch, to project: inout Project, context: inout EditContext, adjusting: ((EditCommand, Project) -> EditCommand)?) throws -> [ValidationIssue] {
         var working = project
         var pending = context
         pending.defersPrivacyCoverage = true
@@ -16,7 +53,13 @@ public enum Editing {
         // and each batch looks at the disk afresh.
         let files = RedactionSafety.FileLookups()
         pending.privacyFiles = files
-        for (index, command) in batch.commands.enumerated() {
+        var ran = batch
+        for (index, submitted) in batch.commands.enumerated() {
+            var command = submitted
+            if let adjusting {
+                command = adjusting(submitted, working)
+                ran.commands[index] = command
+            }
             do { try apply(command, to: &working, context: &pending) }
             catch let error as EditError where batch.commands.count > 1 {
                 throw EditError.invalid("command \(index + 1) of \(batch.commands.count): \(error.description)")
@@ -30,6 +73,7 @@ public enum Editing {
         pending.privacyFiles = context.privacyFiles
         project = working
         context = pending
+        batch = ran
         return issues
     }
 
@@ -1955,10 +1999,24 @@ public enum Editing {
         context.createdIDs.append(marker.id)
     }
 
+    static func keepingMarkerOnTheTimeline(_ command: EditCommand, in project: Project) -> EditCommand {
+        guard case .updateMarker(let markerID, .object(var fields)) = command else { return command }
+        let marker = project.markers.first { $0.id == markerID }
+        for (key, current) in [("time", marker?.time), ("duration", marker?.duration)] {
+            switch fields[key] {
+            case .number(let value)? where value < 0 && value.isFinite: fields[key] = .number(0)
+            case nil where current.map({ $0 < .zero }) == true: fields[key] = .number(0)
+            default: break
+            }
+        }
+        return .updateMarker(markerID: markerID, patch: .object(fields))
+    }
+
     static func updateMarker(_ p: inout Project, _ markerID: String, _ patch: JSONValue) throws {
         guard let index = p.markers.firstIndex(where: { $0.id == markerID }) else { throw EditError.notFound("marker \(markerID)") }
         try requireObject(patch, forbidden: ["id"], what: "marker")
-        p.markers[index] = try JSONValue.applyMergePatch(patch, to: p.markers[index])
+        var marker: Marker = try JSONValue.applyMergePatch(patch, to: p.markers[index])
+        p.markers[index] = marker
         p.markers.sort { $0.time < $1.time }
     }
 

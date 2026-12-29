@@ -52,8 +52,14 @@ public enum FrameScanner {
         let built = try await CompositionAssembler.build(ready)
         let tracks = try await built.composition.loadTracks(withMediaType: .video)
         guard !tracks.isEmpty else { return [] }
-        let timeline = TimeRange(start: .zero, end: built.duration)
-        let wanted = ranges.compactMap { $0.intersection(timeline) }.filter { $0.duration > .zero }
+        // The frames an export of it has (`RenderPlanner.framesEnd`).
+        let timeline = TimeRange(start: .zero, end: RenderPlanner.framesEnd(of: built.duration))
+        // From the frame showing at each range's start, as the export and
+        // the privacy check read: a range inside one frame (1.010 to
+        // 1.025 s at 30 fps) measured nothing.
+        let rate = ready.project.settings.frameRate
+        let wanted = ranges.map { TimeRange(start: Time.frames(max(.zero, $0.start).frameIndex(at: rate), at: rate), end: $0.end) }
+            .compactMap { $0.intersection(timeline) }.filter { $0.duration > .zero }
         let pieces = QualityCheck.pieces(of: wanted, every: pieceLength)
         let leadIn = await hasHDR(built.composition, decoded: decodedFiles(built)) ? hdrLeadIn : .zero
         let source = Unchecked((built: built, tracks: tracks))
@@ -151,8 +157,17 @@ public enum FrameScanner {
     private static func readNow(_ built: BuiltComposition, tracks: [AVAssetTrack], range: TimeRange, scanlines: Bool, leadIn: Time, stallLimit: TimeInterval, from start: Time?) throws -> [FrameStats] {
         let reader = try AVAssetReader(asset: built.composition)
         // As an export does: frames that can't be decoded from a seek are
-        // read from their keyframe, and those before the range dropped.
-        let from = start ?? ExportPipeline.readStart(max(.zero, range.start - leadIn), composition: built.composition, instructions: built.videoComposition.instructions)
+        // read from their keyframe, and those before the range dropped. And
+        // from one of the project's frames (`ExportPipeline.onFrame`): a
+        // reader's frames step on from where it starts, and a piece from
+        // 10 s at 29.97 fps read the timeline 10 ms before each of its
+        // frames, so other pictures than an export's, and one too many
+        // before the end.
+        let step = Time(cmTime: built.videoComposition.frameDuration)
+        let from = start ?? ExportPipeline.onFrame(
+            ExportPipeline.readStart(ExportPipeline.onFrame(max(.zero, range.start - leadIn), step: step), composition: built.composition, instructions: built.videoComposition.instructions),
+            step: step
+        )
         reader.timeRange = CMTimeRange(start: from.cmTime, end: range.end.cmTime)
         let output = AVAssetReaderVideoCompositionOutput(videoTracks: tracks, videoSettings: [
             kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA
@@ -252,7 +267,8 @@ public enum FrameScanner {
 }
 
 /// Calls `onStall` once if `noteProgress` isn't called for `limit` seconds,
-/// for a blocking read that has no timeout of its own.
+/// for a blocking read that has no timeout of its own. Time inside
+/// `paused(_:)` doesn't count, and the wait starts again after it.
 final class StallWatch: @unchecked Sendable {
     private let lock = NSLock()
     private let limit: TimeInterval
@@ -260,6 +276,7 @@ final class StallWatch: @unchecked Sendable {
     private let timer: any DispatchSourceTimer
     private var last = Date()
     private var fired = false
+    private var pauses = 0
 
     init(limit: TimeInterval, onStall: @escaping @Sendable () -> Void) {
         self.limit = limit
@@ -277,11 +294,25 @@ final class StallWatch: @unchecked Sendable {
 
     func noteProgress() { lock.withLock { last = Date() } }
 
+    /// Runs `body` without counting its time against the reader: work of
+    /// the caller's own between frames, like reading a frame's text, which
+    /// a fresh install's first frame takes 30 to 40 s over.
+    func paused<T>(_ body: () throws -> T) rethrows -> T {
+        lock.withLock { pauses += 1 }
+        defer {
+            lock.withLock {
+                pauses -= 1
+                last = Date()
+            }
+        }
+        return try body()
+    }
+
     func stop() { timer.cancel() }
 
     func tick(at now: Date = Date()) {
         let due: Bool = lock.withLock {
-            guard !fired, now.timeIntervalSince(last) >= limit else { return false }
+            guard !fired, pauses == 0, now.timeIntervalSince(last) >= limit else { return false }
             fired = true
             return true
         }

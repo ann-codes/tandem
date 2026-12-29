@@ -42,9 +42,11 @@ final class PrivacyScanTests: XCTestCase {
         var opaqueVideoClipIDs: Set<String> = ["clip_screen"]
         var visibleClipIDs: Set<String> = ["clip_screen", "clip_card", "clip_early_card"]
         private(set) var asked = 0
+        private(set) var askedTimes: [Time] = []
 
         func read(_ times: [Time]) -> [ReadFrame] {
             asked += times.count
+            askedTimes += times
             return times.map { time in
                 var frame = ReadFrame(
                     time: time,
@@ -58,7 +60,9 @@ final class PrivacyScanTests: XCTestCase {
         }
     }
 
-    func run(_ project: Project, _ reader: FakeReader, from: Double = 0, to: Double = 60) async throws -> (problems: [CheckProblem], notes: [CheckProblem]) {
+    /// Every frame of everything unless `reading` says otherwise, as most
+    /// of these are about what's made of a frame, not which are read.
+    func run(_ project: Project, _ reader: FakeReader, from: Double = 0, to: Double = 60, reading: PrivacyCheck.Reading = .everything) async throws -> PrivacyCheck.Findings {
         // These model-only frames represent opaque RGB video, apart from
         // the explicit alpha/cutout/translucency cases in each fixture.
         reader.opaqueVideoClipIDs = Set(project.videoTracks.flatMap(\.clips).filter { clip in
@@ -66,15 +70,18 @@ final class PrivacyScanTests: XCTestCase {
             return item.kind == .video && !item.hasAlpha
         }.map(\.id))
         reader.visibleClipIDs = Set(project.videoTracks.flatMap(\.clips).map(\.id))
-        return try await PrivacyCheck.run(project: project, ranges: [TimeRange(start: t(from), end: t(to))], folder: nil) { times, _ in reader.read(times) }
+        return try await PrivacyCheck.run(project: project, ranges: [TimeRange(start: t(from), end: t(to))], folder: nil, reading: reading) { times, _ in reader.read(times) }
     }
 
     func frame(_ n: Int) -> Time { Time(seconds: Double(n) / 30) }
 
+    /// `--every-frame` (#135): text shown for under half a second inside
+    /// one picture is still found. A sampled read can miss it
+    /// (`testASampledReadCanMissTextFlashingInsideOnePicture`).
     func testAnExposureEntirelyBetweenHalfSecondSamplesIsFound() async throws {
         let reader = FakeReader()
         reader.shows = [(t(0.1), t(0.3), ReadLine(text: "jane@example.com", box: CGRect(x: 0.2, y: 0.3, width: 0.3, height: 0.02)))]
-        let found = try await run(project(), reader, to: 1)
+        let found = try await run(project(), reader, to: 1, reading: .everything)
         XCTAssertEqual(found.problems.count, 1)
         XCTAssertEqual(found.problems.first?.start, t(0.1))
         XCTAssertEqual(found.problems.first?.end, t(0.3))
@@ -409,7 +416,7 @@ final class PrivacyScanTests: XCTestCase {
         // the half-second samples at both ends.
         let email = ReadLine(text: "Owner  jane@example.com  Admin", box: CGRect(x: 0.2, y: 0.3, width: 0.3, height: 0.02))
         reader.shows = [(frame(301), frame(453), email)]
-        let found = try await run(project(), reader)
+        let found = try await run(project(), reader, reading: .everything)
 
         XCTAssertEqual(found.problems.count, 1)
         let problem = try XCTUnwrap(found.problems.first)
@@ -659,10 +666,49 @@ final class PrivacyScanTests: XCTestCase {
             return true
         }
         let cg = try XCTUnwrap(image.cgImage(forProposedRect: nil, context: nil, hints: nil))
-        let frame = FrameTextReader.recognise(cg, at: .zero)
-        XCTAssertTrue(frame.lines.contains { $0.text.contains("jane@example.com") }, "\(frame.lines.map(\.text))")
-        let line = try XCTUnwrap(frame.lines.first { $0.text.contains("jane@") })
-        XCTAssertEqual(line.box.midY, 115.0 / 720, accuracy: 0.03, "from the top")
-        XCTAssertEqual(frame.codes.count, 1)
+        // As the check reads it (the Neural Engine, falling back to the
+        // CPU), and on the CPU the fallback uses.
+        for (name, frame) in [("recognise", FrameTextReader.recognise(cg, at: .zero)), ("CPU", try FrameTextReader.perform(cg, at: .zero, onCPU: true))] {
+            XCTAssertNil(frame.recognitionError, name)
+            XCTAssertTrue(frame.lines.contains { $0.text.contains("jane@example.com") }, "\(name): \(frame.lines.map(\.text))")
+            let line = try XCTUnwrap(frame.lines.first { $0.text.contains("jane@") })
+            XCTAssertEqual(line.box.midY, 115.0 / 720, accuracy: 0.03, "from the top")
+            XCTAssertEqual(frame.codes.count, 1, name)
+        }
+    }
+
+    /// The app, open since the morning of 17 Dec 2026, lost the Neural
+    /// Engine's text model (E5RT "Code: 13") and every privacy check through
+    /// it failed on its first frame. A failed Neural Engine read is read
+    /// again on the CPU, and later frames go straight there.
+    func testTextRecognitionFallsBackToTheCPUWhenTheNeuralEngineFails() {
+        struct NeuralEngineGone: Error {}
+        let fallback = FrameTextReader.ComputeFallback()
+        var tries: [Bool] = []
+        let read = { (time: Time) in
+            FrameTextReader.recognise(at: time, fallback: fallback) { onCPU in
+                tries.append(onCPU)
+                if !onCPU { throw NeuralEngineGone() }
+                return ReadFrame(time: time, lines: [ReadLine(text: "jane@example.com", box: .zero, confidence: 1)])
+            }
+        }
+        let first = read(t(1))
+        XCTAssertNil(first.recognitionError)
+        XCTAssertEqual(first.lines.map(\.text), ["jane@example.com"])
+        XCTAssertEqual(tries, [false, true])
+        XCTAssertNil(read(t(2)).recognitionError)
+        XCTAssertEqual(tries, [false, true, true], "later frames skip the Neural Engine")
+
+        // Failing on the CPU too is still a failure: no clean result.
+        let broken = FrameTextReader.recognise(at: t(3), fallback: FrameTextReader.ComputeFallback()) { _ in throw NeuralEngineGone() }
+        XCTAssertNotNil(broken.recognitionError)
+    }
+
+    /// The CLI and API print `localizedDescription`: it said only
+    /// "TandemRender.RenderError error 1" for a failed privacy read.
+    func testRenderErrorsSayWhatWentWrong() {
+        let error: Error = RenderError.media("Text recognition failed at 01:40.000: no model.")
+        XCTAssertEqual(error.localizedDescription, "Text recognition failed at 01:40.000: no model.")
+        XCTAssertEqual((RenderError.compositor("no output buffer") as Error).localizedDescription, "Compositor: no output buffer")
     }
 }

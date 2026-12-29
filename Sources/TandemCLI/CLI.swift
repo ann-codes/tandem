@@ -20,6 +20,23 @@ struct CLI {
         self.environment = environment
     }
 
+    /// What a command line is checked for before anything runs: the
+    /// command exists and takes every option given (for assets and
+    /// segments, the subcommand's own). The tandem skill and the agent guide
+    /// are run through this too (SkillCommandTests), so a `tandem` line
+    /// they teach can't name a command or option that's gone.
+    static func checkUsage(_ parsed: Arguments) throws {
+        guard let name = parsed.command, let command = Help.command(name) else {
+            throw UsageError(message: "There's no `\(parsed.command ?? "")` command.")
+        }
+        try parsed.check(allowed: command.options, command: name)
+        switch name {
+        case "assets": _ = try AssetsCommand.checkOptions(parsed)
+        case "segments": _ = try SegmentsCommand.checkOptions(parsed)
+        default: break
+        }
+    }
+
     func run() async -> Int32 {
         let parsed: Arguments
         do {
@@ -64,7 +81,7 @@ struct CLI {
             return 0
         }
         do {
-            try parsed.check(allowed: command.options, command: name)
+            try Self.checkUsage(parsed)
             return try await execute(name, parsed)
         } catch let error as UsageError {
             return usage(error.message, command: command)
@@ -173,10 +190,10 @@ struct CLI {
             return show(try await client().call(request), json: json)
         case "undo":
             try args.expectPositionals(atMost: 0, command: name)
-            return show(try await client().call(UndoRequest(expectedRevision: try args.integer("expect"), count: try args.integer("count"))), json: json)
+            return show(try await client().call(UndoRequest(expectedRevision: try args.integer("expect"), count: try args.integer("count"), others: args.has("others") ? true : nil)), json: json)
         case "redo":
             try args.expectPositionals(atMost: 0, command: name)
-            return show(try await client().call(RedoRequest(expectedRevision: try args.integer("expect"), count: try args.integer("count"))), json: json)
+            return show(try await client().call(RedoRequest(expectedRevision: try args.integer("expect"), count: try args.integer("count"), others: args.has("others") ? true : nil)), json: json)
         case "history":
             try args.expectPositionals(atMost: 0, command: name)
             return show(try await client().call(HistoryRequest(limit: try args.integer("limit"))), json: json)
@@ -212,13 +229,31 @@ struct CLI {
             return result.ok ? 0 : 1
         case "check":
             try args.expectPositionals(atMost: 0, command: name)
-            let request = CheckRequest(
+            var request = CheckRequest(
                 from: try time(args, "from"), to: try time(args, "to"),
                 changed: args.has("changed") ? true : nil, quick: args.has("quick") ? true : nil, cuts: args.has("cuts") ? true : nil,
                 listen: args.has("listen") ? true : nil, width: try args.integer("width"), privacy: args.has("privacy") ? true : nil,
-                format: args.options["format"]
+                format: args.options["format"], everyFrame: args.has("every-frame") ? true : nil, all: args.has("all") ? true : nil,
+                estimate: args.has("estimate") ? true : nil
             )
-            let result = try await client().call(request)
+            guard request.privacy == true, request.estimate != true else {
+                let result = try await client().call(request)
+                _ = show(result, json: json)
+                return result.ok ? 0 : 1
+            }
+            // A whole film's privacy check runs for a long time in one
+            // request: say how far it's got as it goes, and if it's cut off.
+            let follower = CheckFollower()
+            request.progressID = follower.id
+            let result: CheckResult
+            do {
+                result = try await client().call(request, onEvent: { event in
+                    guard !json else { _ = follower.lines(for: event); return }
+                    for line in follower.lines(for: event) { FileHandle.standardError.write(Data((line + "\n").utf8)) }
+                })
+            } catch {
+                throw follower.explain(error)
+            }
             _ = show(result, json: json)
             return result.ok ? 0 : 1
         case "sync":
@@ -749,6 +784,10 @@ struct CLI {
                 case .export:
                     if let job = event.export {
                         line += "export \((job.output as NSString).lastPathComponent) \(job.state.rawValue) \(Int(job.progress * 100))%"
+                    }
+                case .check:
+                    if let check = event.check {
+                        line += "privacy check \(check.state.rawValue) \(Int(check.fraction * 100))%  (\(event.author ?? "?"))"
                     }
                 default:
                     line += "r\(event.revision ?? 0)  \(event.kind.rawValue)  \(event.label ?? "")  (\(event.author ?? "?"))"

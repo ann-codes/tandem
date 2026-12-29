@@ -41,10 +41,11 @@ While working on Tandem itself, `swift build --package-path .` builds it at
 - Set `TANDEM_AUTHOR=claude` (or pass `--author claude`) so your edits are
   credited to you. Without it they show up as `cli`.
 - Output is plain text for reading; `--json` on any command gives the JSON
-  result ([JSON output](#json-output)). Errors exit 1 (2 for usage
-  mistakes); with `--json` the error is `{"error": {...}}` on standard
-  output. When you pipe `--json`, use `set -o pipefail` or check the
-  `error` key.
+  result ([JSON output](#json-output)). Errors exit 1; with `--json` the
+  error is `{"error": {...}}` on standard output; usage mistakes exit 2. `check`, `validate`, `wait`,
+  `transcribe` and `sync --check` exit 1 with their result when they find
+  a problem or time out. When you pipe `--json`, use `set -o pipefail` or
+  check the `error` key.
 - When the Tandem app has the project open, every command goes through the
   app, so your edits appear in front of Mike as you make them. When it's
   closed, each command opens the file, edits, saves and lets go. `tandem
@@ -58,8 +59,8 @@ While working on Tandem itself, `swift build --package-path .` builds it at
   `tandem media` or `tandem status` in a sleep loop.
 - MCP: `claude mcp add tandem -- ~/Applications/Tandem.app/Contents/MacOS/tandem mcp`.
   The tools mirror the CLI commands and take the same arguments, plus
-  `project` and `json: true`; the `apply` tool's input schema describes
-  every edit command.
+  `project` (on most) and `json: true`; the `apply` tool's input schema
+  describes every edit command.
 - HTTP: the app (or `tandem serve`) listens on 127.0.0.1; the port and a
   bearer token are in `<video folder>/.tandem/<name>.lock`. `POST
   /v1/<operation>` takes the same JSON as the MCP tool.
@@ -106,22 +107,24 @@ the call but before it answered, so an edit may have been applied: check
 `tandem history` before sending it again.
 
 **Restarts.** You can keep working while Tandem restarts (a new build going
-in). When it quits, calls it's already running finish and answer first.
+in). When it quits, calls it's already running get 2 seconds to answer; a
+longer read (`check`, `frames`) is sent again once the project is open, and
+an export keeps the app open until it's done.
 Commands sent while it's closing or opening the project again wait for it,
 up to 90 seconds, and say so on stderr after a couple of seconds. While it's
 closed they edit the file directly. `tandem watch`, with or without
 `--once`, carries on through the restart. A new build is swapped in whole,
 so `tandem` never runs a half-installed copy.
 
-**Undo.** `undo` reverts the last batch, whoever made it, so pass
-`expectedRevision` to undo only if nothing happened since your edit. That
-check is strict, new media included, because the last batch would then be
-Tandem's media scan rather than your edit. Each undo makes a new revision,
-so to back out several edits use `tandem undo --count N` (MCP and HTTP
-`count`) rather than undoing twice. The first step is whatever is on top
-(so pass `expectedRevision`); after it, it stops early if the history runs
-out or at an edit someone else made (Tandem's media scans don't stop it, and
-`stopped` says why), and the result lists each step's `labels` and
+**Undo.** `undo` reverts the last batch, so pass `expectedRevision` to undo
+only if nothing happened since your edit (strict: after a media scan, the
+last batch is the scan). Undo and redo only take your own edits (`--author`
+or `TANDEM_AUTHOR`) and media scans: at someone else's they change nothing
+and name it (`notYours`; `--others`, MCP and HTTP `others`, takes it
+anyway). To back out several edits use `tandem undo --count N` (MCP and
+HTTP `count`), as each undo makes a new revision; with fewer than N steps it
+undoes nothing. If the project changes between steps it stops early
+(`stopped` says why), and the result lists each step's `labels` and
 `authors`. With the app
 closed, undo history for CLI and MCP edits is kept in
 `.tandem/<name>.undo.json`, so `tandem undo` works across commands. It's
@@ -272,11 +275,12 @@ follows.
   recordings and a Short that opens on a back-reference, or a Q&A Short
   whose opening has no question; `--cuts` finds clipped words at cuts, and `--listen` hears
   each join and prints what's heard there.
-- `tandem check --privacy` before every export: private text a viewer
-  could read (emails, phone numbers, addresses, references, ID, money,
-  crypto, travel, keys, notes marked private, family, lists of names, QR
-  codes), with a `redact` suggestion when its source is known, and every stretch
-  of readable text to look through ([recipe](agents/layout-and-colour.md#find-private-text-before-export)).
+- `tandem check --privacy`: private text a viewer could read, with a
+  `redact` suggestion. When the video may well show something private
+  (screen recordings of Mike's apps, inbox, messages, terminals, browser
+  tabs, documents), run it with `--estimate`, ask Mike in your
+  end-of-turn card whether to run it (why, and how long it takes);
+  not for camera-only videos ([recipe](agents/layout-and-colour.md#find-private-text)).
 - `tandem claims` once the take is cut: every line that names something
   or makes a claim, with what's on screen over it. Answer each in
   `<name>.claims.json` and pin `--markdown` for Mike before the B-roll
@@ -284,8 +288,8 @@ follows.
 - `tandem handback` before your final message: the two to five places
   Mike should look at first, which the app walks him through before the
   rest of your highlighted changes. It refuses until the checks above have
-  run on your changes since your last edit, with no problems and every
-  note fixed or answered, and says what to run
+  run on your changes since your last edit, with every problem and note
+  they left fixed or answered, and says what to run
   ([details](agents/review-and-history.md#hand-back-what-to-look-at-first)).
 - `tandem diff --since <revision>` for what Mike changed since your last
   round, and `tandem comments` for the notes he left on the timeline.
@@ -298,7 +302,7 @@ and the rest in full.
 
 ### JSON output
 
-A `--json` result is an object with the project's `revision` in it. Fields
+A `--json` result is an object, most with the project's `revision`. Fields
 can be missing (`video`, `audio`, `name`, `linkGroup` on a clip), so read
 them with a default. `timeline --json` has `videoTracks` (bottom to top)
 and `audioTracks`, not one `tracks`. [agents/json-output.md](agents/json-output.md)
@@ -333,7 +337,7 @@ One line each; `tandem help <command>` has the options and what they do.
 | `tandem diff --since <ref>` | what changed since a revision, backup or export |
 | `tandem restore --from <ref>` | put clips back as they were (dry run without `--apply`) |
 | `tandem validate` | check the project for problems |
-| `tandem check` | what Mike would catch in review (`--changed`, `--quick`, `--cuts`, `--listen`), or private text a viewer could read (`--privacy`, before every export) |
+| `tandem check` | what Mike would catch in review (`--changed`, `--quick`, `--cuts`, `--listen`), or private text a viewer could read (`--privacy`, when Mike says) |
 | `tandem sync [<seconds> \| --check \| <file>...]` | how late each camera's picture is, or set it; measure voice against lips on each file; or line another angle or mic up with the camera by sound |
 | `tandem comments` | Mike's timeline comments (`resolve <id>`) |
 | `tandem waiting` | what waits in every project in the folder (comments, handback, edits to review), read light, for tools watching a folder of Shorts |
@@ -375,7 +379,7 @@ maps every command to its HTTP endpoint and MCP tool.
 | [agents/edit-commands.md](agents/edit-commands.md) | batches, an index of every edit command, and what help doesn't say: levels, stickers, keyframe values, gain keyframes, crop units, `insertTime`, transitions and sounds, templates, section cards, joins |
 | [agents/cutting.md](agents/cutting.md) | Tighten pauses; Take out fillers; Cut a phrase; Rough cuts and false starts; Join through-edits; Keep the camera in sync; Add another angle or an external mic |
 | [agents/broll-and-titles.md](agents/broll-and-titles.md) | Show what he says: the proof list (`claims`); Put B-roll over a sentence; Add a title (presets, animations, style); Add a section card |
-| [agents/layout-and-colour.md](agents/layout-and-colour.md) | Set the PiP layout; Zoom into the screen recording; Hide part of the picture (`redact`); Find private text before export (`check --privacy`); Grade the camera take |
+| [agents/layout-and-colour.md](agents/layout-and-colour.md) | Set the PiP layout; Zoom into the screen recording; Hide part of the picture (`redact`); Find private text (`check --privacy`); Grade the camera take |
 | [agents/sound.md](agents/sound.md) | Level the voice; Tame the peaks on a quiet mic; Clean up a roomy mic; Check the sound; Put a swoosh on every push |
 | [agents/shorts.md](agents/shorts.md) | Make a short; Caption a short |
 | [agents/assets.md](agents/assets.md) | the asset library and shared library; Credits for the description; Reuse an intro, an outro or a call to action (segments) |
