@@ -9,7 +9,7 @@ Tandem is Mike's video editor, built for working in turns with an agent:
 you edit the project through the `tandem` command, Mike reviews in the
 app, and the timeline shows him exactly what you changed. The guide's
 entry point is `docs/AGENTS.md` in the Tandem repo
-(`~/dev/me/tandem/docs/AGENTS.md` on Mike's Mac): how editing works, the
+(`~/code/tandem/docs/AGENTS.md` on Ann's Mac): how editing works, the
 command index, and a table of recipes and topics in `docs/agents/` (B-roll,
 titles, cards, shorts, captions, sound, review and more). `tandem help
 <command>` gives a command's options, and `tandem help <edit command>`
@@ -69,7 +69,7 @@ rounds up.
    For a job that touches many things at once (every caption, every push),
    write a short script against the SDK in the Tandem repo's
    `sdk/` folder instead of hand-building JSON or throwaway Python:
-   `~/.bun/bin/bun ~/dev/me/tandem/sdk/run.ts "<name>.tandem" script.ts`
+   `~/.bun/bin/bun ~/code/tandem/sdk/run.ts "<name>.tandem" script.ts`
    (or `-e '<code>'`). `t.project()` finds clips, transitions and captions,
    `t.edit(label, commands)` dry-runs then applies one labelled batch against
    the revision you read, and it prints only what the script returns.

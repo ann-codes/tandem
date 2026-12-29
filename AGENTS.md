@@ -75,3 +75,8 @@ this repo root. It requires macOS 15 or newer and Xcode 26 or newer with Swift 6
 - Avoid eyebrows and kickers in new UI designs.
 - Start PR descriptions with `## Why`, explaining what prompted the change
   and why it is worth making.
+
+## Life-OS Changelog
+
+- `life-os` appends new Discord-triaged items (ideas, issues, sources, receipts) as `- [ ]` bullets to `LIFE_OS_CHANGELOG.md` at the repo root.
+- At the start of a session (or when Ann first asks to work on this repo), check `LIFE_OS_CHANGELOG.md` if it exists. If there are unchecked `- [ ]` items, mention them briefly as a reminder, and check them off (`- [x]`) once Ann acknowledges or acts on them.
